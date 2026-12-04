@@ -380,12 +380,21 @@ fn an_symbol_setzen(w: &WebviewWindow) -> tauri::Result<()> {
 
 /// Schiebt das Fenster ganz in den nutzbaren Bereich seines Bildschirms
 /// (ohne Taskleiste und Menüleiste), etwa nach einem Bildschirmwechsel.
+/// Gemessen wird der sichtbare Inhalt: unter Windows hat das Fenster links,
+/// rechts und unten einen unsichtbaren Rand. Am linken Bildschirmrand liegt
+/// seine Ecke damit schon auf dem Nachbarbildschirm, und das Fenster sprang
+/// bei jeder Größenänderung dorthin.
 fn in_sichtbaren_bereich(w: &WebviewWindow) {
-    let (Ok(pos), Ok(groesse)) = (w.outer_position(), w.outer_size()) else {
+    let (Ok(aussen), Ok(pos)) = (w.outer_position(), w.inner_position()) else {
         return;
     };
+    let groesse = w.inner_size().unwrap_or_default();
+    let breite = i32::try_from(groesse.width).unwrap_or(0);
+    let hoehe = i32::try_from(groesse.height).unwrap_or(0);
+    let mitte_x = f64::from(pos.x + breite / 2);
+    let mitte_y = f64::from(pos.y + hoehe / 2);
     let monitor = w
-        .monitor_from_point(f64::from(pos.x), f64::from(pos.y))
+        .monitor_from_point(mitte_x, mitte_y)
         .ok()
         .flatten()
         .or_else(|| w.current_monitor().ok().flatten())
@@ -395,8 +404,6 @@ fn in_sichtbaren_bereich(w: &WebviewWindow) {
     };
 
     let bereich = monitor.work_area();
-    let breite = i32::try_from(groesse.width).unwrap_or(0);
-    let hoehe = i32::try_from(groesse.height).unwrap_or(0);
     let links = bereich.position.x;
     let oben = bereich.position.y;
     let rechts = links + i32::try_from(bereich.size.width).unwrap_or(0) - breite;
@@ -405,7 +412,8 @@ fn in_sichtbaren_bereich(w: &WebviewWindow) {
     let x = pos.x.clamp(links, rechts.max(links));
     let y = pos.y.clamp(oben, unten.max(oben));
     if (x, y) != (pos.x, pos.y) {
-        let _ = w.set_position(PhysicalPosition::new(x, y));
+        let ziel = PhysicalPosition::new(aussen.x + x - pos.x, aussen.y + y - pos.y);
+        let _ = w.set_position(ziel);
     }
 }
 

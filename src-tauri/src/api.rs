@@ -7,7 +7,7 @@
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 /// Adresse der API, für Tests überschreibbar mit `HORAKA_API_URL`.
@@ -139,12 +139,18 @@ struct FehlerEintrag {
     detail: Option<String>,
 }
 
+static HTTP_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+
 pub fn http() -> reqwest::Client {
-    reqwest::Client::builder()
-        .user_agent(concat!("HorakaDesktop/", env!("CARGO_PKG_VERSION")))
-        .timeout(Duration::from_secs(15))
-        .build()
-        .expect("HTTP-Client")
+    HTTP_CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .user_agent(concat!("HorakaDesktop/", env!("CARGO_PKG_VERSION")))
+                .timeout(Duration::from_secs(15))
+                .build()
+                .expect("HTTP-Client")
+        })
+        .clone()
 }
 
 /// Sprachen der App (Fenster, Tray, Meldungen).
@@ -154,15 +160,14 @@ pub const SPRACHEN: [&str; 8] = ["de", "en", "fr", "es", "it", "nl", "pl", "pt"]
 static WAHL: Mutex<String> = Mutex::new(String::new());
 
 pub fn sprache_waehlen(wahl: &str) {
-    if let Ok(mut w) = WAHL.lock() {
-        *w = wahl.to_string();
-    }
+    let mut w = WAHL.lock().unwrap_or_else(|e| e.into_inner());
+    *w = wahl.to_string();
 }
 
 /// Sprache der App und der Meldungen der API: gewählt, sonst die des
 /// Systems, sonst Englisch.
 pub fn sprache() -> &'static str {
-    let wahl = WAHL.lock().map(|w| w.clone()).unwrap_or_default();
+    let wahl = WAHL.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let gesucht = if wahl.is_empty() || wahl == "system" {
         sys_locale::get_locale().unwrap_or_default().to_lowercase()
     } else {
@@ -338,14 +343,14 @@ pub async fn notizvorschlaege(
     aufrufen(reqwest::Method::GET, &pfad, None).await
 }
 
-/// `aktion` ist start, stop oder switch. Ohne Projekt stoppt stop alle
+/// `aktion` ist start, stop, toggle oder switch. Ohne Projekt stoppt stop alle
 /// laufenden Timer.
 pub async fn ausloesen(
     aktion: &str,
     projekt: Option<i64>,
     taetigkeit: Option<i64>,
 ) -> Result<Timer, Fehler> {
-    if !matches!(aktion, "start" | "stop" | "switch") {
+    if !matches!(aktion, "start" | "stop" | "toggle" | "switch") {
         return Err(Fehler::neu("invalid_action", None));
     }
 

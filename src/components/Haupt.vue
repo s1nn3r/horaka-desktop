@@ -4,7 +4,7 @@ import { alsFehler, aufGezeigt, ausloesen, eintragVerwerfen } from '../befehle';
 import { t } from '../i18n';
 import { kontextmenue } from '../kontext';
 import { useReihenfolge } from '../reihenfolge';
-import type { Aktion, Auswahl, Fehler, Kombination, Projekt, Stand, Taetigkeit, Timer } from '../typen';
+import type { Aktion, Auswahl, Eintrag, Fehler, Kombination, Projekt, Stand, Taetigkeit, Timer } from '../typen';
 import { dauer, seit, useUhr } from '../zeit';
 import Kopf from './Kopf.vue';
 import NotizFeld from './NotizFeld.vue';
@@ -80,7 +80,7 @@ const treffer = computed<Paar[]>(() => {
             ergebnis.push({ schluessel: `${projekt.id}:0`, projekt, taetigkeit: null });
         }
         for (const taetigkeit of projekt.activities) {
-            if (passt(`${basis} ${taetigkeit.name}`, begriffe) && !passt(basis, begriffe)) {
+            if (passt(`${basis} ${taetigkeit.name}`, begriffe)) {
                 ergebnis.push({ schluessel: `${projekt.id}:${taetigkeit.id}`, projekt, taetigkeit });
             }
         }
@@ -159,6 +159,17 @@ function startFeldMerken(id: number, feld: unknown) {
     }
 }
 
+const loeschFrage = ref<Eintrag | null>(null);
+
+function loeschenBestaetigen() {
+    const eintrag = loeschFrage.value;
+    if (!eintrag) {
+        return;
+    }
+    loeschFrage.value = null;
+    void ausfuehren(() => eintragVerwerfen(eintrag.id));
+}
+
 // Rechtsklick auf eine Zeile; „Notiz“ springt in das Feld unter dem laufenden Timer.
 function menue(projekt: number, taetigkeit: number | null, lauf = laufende.value.find((l) => l.eintrag.project_id === projekt && (taetigkeit === null || l.eintrag.activity_id === taetigkeit))?.eintrag) {
     kontextmenue(lauf ?? null, {
@@ -166,7 +177,7 @@ function menue(projekt: number, taetigkeit: number | null, lauf = laufende.value
         stoppen: () => void aktion('stop', projekt),
         notiz: (e) => notizFelder.get(e.id)?.oeffnen(),
         start: (e) => startFelder.get(e.id)?.oeffnen(),
-        loeschen: (e) => void ausfuehren(() => eintragVerwerfen(e.id)),
+        loeschen: (e) => (loeschFrage.value = e),
     });
 }
 
@@ -188,17 +199,27 @@ onBeforeUnmount(() => abmelden.forEach((fn) => fn()));
         {{ t.laden.offline }}
     </div>
 
+    <div v-if="loeschFrage" role="alertdialog" class="flex flex-wrap items-center gap-2 border-b border-destructive/30 bg-destructive/10 px-3 py-2 text-[12px]">
+        <span class="min-w-0 flex-1 font-medium text-destructive">{{ t.haupt.loeschenBestaetigen }}</span>
+        <button type="button" class="h-7 rounded-md border border-border bg-background px-2.5 font-medium hover:bg-muted" @click="loeschFrage = null">
+            {{ t.haupt.abbrechen }}
+        </button>
+        <button type="button" class="h-7 rounded-md bg-destructive px-2.5 font-medium text-destructive-foreground" :disabled="beschaeftigt" @click="loeschenBestaetigen">
+            {{ t.haupt.loeschen }}
+        </button>
+    </div>
+
     <!-- Laufende Timer mit live tickender Dauer. -->
     <section v-if="irgendwasLaeuft" class="border-b border-border bg-primary-tint px-3 py-2">
         <div class="mb-1 flex items-center justify-between">
-            <h2 class="text-[12px] font-semibold tracking-wide text-primary uppercase">{{ t.haupt.laufend }}</h2>
+            <h2 class="text-[12px] font-semibold text-primary">{{ t.haupt.laufend }}</h2>
             <button v-if="laufende.length > 1" type="button" class="text-[12px] font-medium text-destructive" :disabled="beschaeftigt" @click="aktion('stop')">
                 {{ t.haupt.alleStoppen }}
             </button>
         </div>
         <div v-for="l in laufende" :key="l.eintrag.id" class="py-1" @contextmenu.prevent="menue(l.eintrag.project_id, l.eintrag.activity_id, l.eintrag)">
             <div class="flex min-h-11 items-center gap-2">
-                <span class="size-2.5 shrink-0 animate-pulse rounded-full" :style="{ background: l.paar?.projekt.color ?? 'currentColor' }" />
+                <span class="size-2.5 shrink-0 animate-pulse rounded-full motion-reduce:animate-none" :style="{ background: l.paar?.projekt.color ?? 'currentColor' }" />
                 <div class="min-w-0 flex-1">
                     <div class="truncate font-medium">{{ l.paar?.projekt.name ?? `#${l.eintrag.project_id}` }}</div>
                     <div class="truncate text-[12px] text-muted-foreground">
@@ -211,6 +232,7 @@ onBeforeUnmount(() => abmelden.forEach((fn) => fn()));
                     class="flex size-8 shrink-0 items-center justify-center rounded-full bg-destructive text-destructive-foreground"
                     :disabled="beschaeftigt"
                     :title="t.haupt.stoppen"
+                    :aria-label="t.haupt.stoppen"
                     @click="aktion('stop', l.eintrag.project_id)"
                 >
                     <svg viewBox="0 0 16 16" class="size-3.5" aria-hidden="true"><rect x="3.5" y="3.5" width="9" height="9" rx="1.5" fill="currentColor" /></svg>
@@ -242,6 +264,7 @@ onBeforeUnmount(() => abmelden.forEach((fn) => fn()));
             ref="sucheFeld"
             v-model="suche"
             type="search"
+            :aria-label="t.haupt.suche"
             :placeholder="t.haupt.suche"
             class="h-10 w-full rounded-lg border border-border bg-muted px-3 outline-none focus:border-primary focus:bg-background"
             @keydown.enter.prevent="ersterTreffer"
@@ -270,7 +293,7 @@ onBeforeUnmount(() => abmelden.forEach((fn) => fn()));
 
             <template v-for="gruppe in [{ titel: t.haupt.favoriten, liste: favoriten, ziehbar: true }, { titel: t.haupt.zuletzt, liste: zuletzt, ziehbar: false }]" :key="gruppe.titel">
                 <section v-if="gruppe.liste.length > 0" class="mb-2">
-                    <h2 class="px-2 pt-2 pb-1 text-[12px] font-semibold tracking-wide text-muted-foreground uppercase">{{ gruppe.titel }}</h2>
+                    <h2 class="px-2 pt-2 pb-1 text-[12px] font-semibold text-muted-foreground">{{ gruppe.titel }}</h2>
                     <Zeile
                         v-for="p in gruppe.liste"
                         :key="p.schluessel"
@@ -290,7 +313,7 @@ onBeforeUnmount(() => abmelden.forEach((fn) => fn()));
             </template>
 
             <section v-if="auswahl.projects.length > 0">
-                <h2 class="px-2 pt-2 pb-1 text-[12px] font-semibold tracking-wide text-muted-foreground uppercase">{{ t.haupt.projekte }}</h2>
+                <h2 class="px-2 pt-2 pb-1 text-[12px] font-semibold text-muted-foreground">{{ t.haupt.projekte }}</h2>
                 <template v-for="projekt in auswahl.projects" :key="projekt.id">
                     <Zeile
                         :projekt="projekt"

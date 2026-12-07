@@ -26,13 +26,16 @@ pub fn version(app: &AppHandle) -> Option<String> {
     app.state::<Updates>()
         .bereit
         .lock()
-        .unwrap()
+        .unwrap_or_else(|e| e.into_inner())
         .as_ref()
         .map(|u| u.version.clone())
 }
 
 pub fn laeuft(app: &AppHandle) -> bool {
-    *app.state::<Updates>().laeuft.lock().unwrap()
+    *app.state::<Updates>()
+        .laeuft
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
 }
 
 fn fehler(e: impl std::fmt::Display) -> Fehler {
@@ -47,18 +50,38 @@ pub async fn suchen(app: &AppHandle) -> Result<Option<String>, Fehler> {
         .check()
         .await
         .map_err(fehler)?;
-    *app.state::<Updates>().bereit.lock().unwrap() = update;
+    *app.state::<Updates>()
+        .bereit
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = update;
     Ok(version(app))
 }
 
 /// Gefundenes Update laden, installieren und die App neu starten.
-pub async fn installieren(app: &AppHandle) -> Result<(), Fehler> {
-    let Some(update) = app.state::<Updates>().bereit.lock().unwrap().clone() else {
-        return Err(Fehler::neu("no_update", None));
+pub async fn installieren(app: &AppHandle, bei_start: impl FnOnce()) -> Result<(), Fehler> {
+    let update = {
+        let state = app.state::<Updates>();
+        let mut aktiv = state.laeuft.lock().unwrap_or_else(|e| e.into_inner());
+        if *aktiv {
+            return Err(Fehler::neu("update_running", None));
+        }
+        let Some(update) = state
+            .bereit
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+        else {
+            return Err(Fehler::neu("no_update", None));
+        };
+        *aktiv = true;
+        update
     };
-    *app.state::<Updates>().laeuft.lock().unwrap() = true;
+    bei_start();
     let ergebnis = update.download_and_install(|_, _| {}, || {}).await;
-    *app.state::<Updates>().laeuft.lock().unwrap() = false;
+    *app.state::<Updates>()
+        .laeuft
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = false;
     ergebnis.map_err(fehler)?;
     app.restart();
 }

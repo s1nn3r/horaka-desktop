@@ -88,14 +88,17 @@ async function jetztSuchen() {
     }
 }
 
+const trennenFrage = ref(false);
+
 async function verbindungTrennen() {
+    trennenFrage.value = false;
     emit('getrennt', await trennen());
 }
 </script>
 
 <template>
     <header data-tauri-drag-region class="flex cursor-default items-center gap-2 px-2 pt-2.5 pb-2">
-        <button type="button" class="flex size-8 items-center justify-center rounded-md text-muted-foreground hover:bg-muted" :title="t.einstellungen.zurueck" @click="emit('zurueck')">
+        <button type="button" class="flex size-8 items-center justify-center rounded-md text-muted-foreground hover:bg-muted" :title="t.einstellungen.zurueck" :aria-label="t.einstellungen.zurueck" @click="emit('zurueck')">
             <svg viewBox="0 0 16 16" class="size-4" aria-hidden="true">
                 <path d="M10 3L5 8l5 5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" />
             </svg>
@@ -123,7 +126,7 @@ async function verbindungTrennen() {
     <main ref="inhalt" class="flex flex-1 flex-col gap-5 overflow-y-auto p-3">
         <template v-if="reiter === 'allgemein'">
             <section>
-                <h2 class="mb-1.5 px-1 text-[11px] font-semibold tracking-wide text-muted-foreground uppercase">{{ t.einstellungen.thema }}</h2>
+                <h2 class="mb-1.5 px-1 text-[12px] font-semibold text-muted-foreground">{{ t.einstellungen.thema }}</h2>
                 <div class="divide-y divide-border overflow-hidden rounded-xl border border-border bg-muted/40">
                     <div class="px-3 py-2.5">
                         <!-- Symbole wie in Horaka (lucide sun, moon, monitor). -->
@@ -173,7 +176,7 @@ async function verbindungTrennen() {
             </section>
 
             <section>
-                <h2 class="mb-1.5 px-1 text-[11px] font-semibold tracking-wide text-muted-foreground uppercase">{{ t.einstellungen.kompakt }}</h2>
+                <h2 class="mb-1.5 px-1 text-[12px] font-semibold text-muted-foreground">{{ t.einstellungen.kompakt }}</h2>
                 <div class="divide-y divide-border overflow-hidden rounded-xl border border-border bg-muted/40">
                     <SchalterZeile :titel="t.einstellungen.kompakt" :text="t.einstellungen.kompaktText" :an="einstellungen.kompakt" @aendern="(an) => aendern({ kompakt: an })" />
                     <!-- Auch ohne Kompaktansicht einstellbar (man kommt nur über die volle Ansicht hierher), wirkt nur dort. -->
@@ -206,7 +209,7 @@ async function verbindungTrennen() {
             </section>
 
             <section>
-                <h2 class="mb-1.5 px-1 text-[11px] font-semibold tracking-wide text-muted-foreground uppercase">{{ t.einstellungen.notizen }}</h2>
+                <h2 class="mb-1.5 px-1 text-[12px] font-semibold text-muted-foreground">{{ t.einstellungen.notizen }}</h2>
                 <div class="divide-y divide-border overflow-hidden rounded-xl border border-border bg-muted/40">
                     <SchalterZeile
                         :titel="t.einstellungen.notizBeimStoppen"
@@ -228,7 +231,7 @@ async function verbindungTrennen() {
 
         <template v-else>
             <section>
-                <h2 class="mb-1.5 px-1 text-[11px] font-semibold tracking-wide text-muted-foreground uppercase">{{ t.update.titel }}</h2>
+                <h2 class="mb-1.5 px-1 text-[12px] font-semibold text-muted-foreground">{{ t.update.titel }}</h2>
                 <div class="divide-y divide-border overflow-hidden rounded-xl border border-border bg-muted/40">
                     <SchalterZeile :titel="t.update.suchen" :text="t.update.suchenText" :an="einstellungen.updates_suchen" @aendern="(an) => aendern({ updates_suchen: an })" />
                     <div class="flex items-center gap-3 px-3 py-2.5">
@@ -254,7 +257,7 @@ async function verbindungTrennen() {
             </section>
 
             <section>
-                <h2 class="mb-1.5 px-1 text-[11px] font-semibold tracking-wide text-muted-foreground uppercase">{{ t.einstellungen.system }}</h2>
+                <h2 class="mb-1.5 px-1 text-[12px] font-semibold text-muted-foreground">{{ t.einstellungen.system }}</h2>
                 <div class="divide-y divide-border overflow-hidden rounded-xl border border-border bg-muted/40">
                     <SchalterZeile :titel="t.einstellungen.autostart" :text="t.einstellungen.autostartText" :an="autostart" @aendern="autostartSetzen" />
                 </div>
@@ -264,7 +267,16 @@ async function verbindungTrennen() {
                 <div class="divide-y divide-border overflow-hidden rounded-xl border border-border bg-muted/40">
                     <div class="flex flex-col items-start gap-2 px-3 py-2.5">
                         <span class="text-[12px] leading-snug text-muted-foreground">{{ t.einstellungen.trennenText }}</span>
-                        <button type="button" class="h-8 rounded-md border border-border bg-background px-3 text-[12px] font-medium text-destructive hover:bg-muted" @click="verbindungTrennen">
+                        <div v-if="trennenFrage" class="flex flex-wrap items-center gap-2 pt-1">
+                            <span class="w-full text-[12px] font-medium text-destructive">{{ t.einstellungen.trennenBestaetigen }}</span>
+                            <button type="button" class="h-8 rounded-md bg-destructive px-3 text-[12px] font-medium text-destructive-foreground" @click="verbindungTrennen">
+                                {{ t.einstellungen.trennen }}
+                            </button>
+                            <button type="button" class="h-8 rounded-md border border-border bg-background px-3 text-[12px] font-medium hover:bg-muted" @click="trennenFrage = false">
+                                {{ t.haupt.abbrechen }}
+                            </button>
+                        </div>
+                        <button v-else type="button" class="h-8 rounded-md border border-border bg-background px-3 text-[12px] font-medium text-destructive hover:bg-muted" @click="trennenFrage = true">
                             {{ t.einstellungen.trennen }}
                         </button>
                     </div>

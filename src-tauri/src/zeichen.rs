@@ -1,3 +1,5 @@
+#![cfg_attr(not(windows), allow(dead_code))]
+
 //! Play- und Stopp-Zeichen für das Tray-Menü (Windows) in der Farbe des
 //! Projekts: 32 × 32 Pixel RGBA, Formen wie in der App (16er Raster: Play
 //! als Dreieck 4.5/2.8, 4.5/13.2, 13/8, Stopp als Quadrat 3.5 bis 12.5 mit

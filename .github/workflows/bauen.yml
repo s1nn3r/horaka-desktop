@@ -46,9 +46,9 @@ jobs:
       AZURE_SIGNING_ACCOUNT: ${{ secrets.AZURE_SIGNING_ACCOUNT }}
       AZURE_SIGNING_PROFILE: ${{ secrets.AZURE_SIGNING_PROFILE }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v6
 
-      - uses: actions/setup-node@v5
+      - uses: actions/setup-node@v6
         with:
           node-version: 24
           cache: npm
@@ -72,11 +72,20 @@ jobs:
           cargo clippy --manifest-path src-tauri/Cargo.toml -- -D warnings
           cargo test --manifest-path src-tauri/Cargo.toml
 
+      - name: Cache trusted-signing-cli
+        if: matrix.os == 'windows-latest' && env.AZURE_CLIENT_ID != ''
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/trusted-signing-cli.exe
+          key: trusted-signing-cli-win-v1
+
       - name: Prepare Windows signing
         if: matrix.os == 'windows-latest' && env.AZURE_CLIENT_ID != ''
         shell: pwsh
         run: |
-          cargo install trusted-signing-cli --locked
+          if (-not (Get-Command trusted-signing-cli -ErrorAction SilentlyContinue)) {
+            cargo install trusted-signing-cli --locked
+          }
           $befehl = "trusted-signing-cli -e $env:AZURE_SIGNING_ENDPOINT -a $env:AZURE_SIGNING_ACCOUNT -c $env:AZURE_SIGNING_PROFILE -d HorakaDesktop %1"
           @{ bundle = @{ windows = @{ signCommand = $befehl } } } | ConvertTo-Json -Depth 5 | Set-Content -Path src-tauri/tauri.signieren.conf.json
           "TAURI_SIGNIEREN=--config src-tauri/tauri.signieren.conf.json" | Out-File -FilePath $env:GITHUB_ENV -Append

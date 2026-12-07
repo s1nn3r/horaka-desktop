@@ -108,6 +108,16 @@ async function ausfuehren(befehl: () => Promise<Stand>) {
 
 const startFuer = ref<Eintrag | null>(null);
 const startFeld = ref<InstanceType<typeof StartFeld> | null>(null);
+const loeschFrage = ref<Eintrag | null>(null);
+
+function loeschenBestaetigen() {
+    const eintrag = loeschFrage.value;
+    if (!eintrag) {
+        return;
+    }
+    loeschFrage.value = null;
+    void ausfuehren(() => eintragVerwerfen(eintrag.id));
+}
 
 function menue(lauf: Eintrag | null, projekt: number, taetigkeit: number | null) {
     kontextmenue(lauf, {
@@ -119,7 +129,7 @@ function menue(lauf: Eintrag | null, projekt: number, taetigkeit: number | null)
             startFuer.value = e;
             void nextTick(() => startFeld.value?.oeffnen());
         },
-        loeschen: (e) => void ausfuehren(() => eintragVerwerfen(e.id)),
+        loeschen: (e) => (loeschFrage.value = e),
     });
 }
 </script>
@@ -129,6 +139,16 @@ function menue(lauf: Eintrag | null, projekt: number, taetigkeit: number | null)
         <div data-tauri-drag-region class="flex min-w-0 flex-1 flex-col gap-2">
             <div v-if="offline" role="status" class="px-0.5 text-[11px] leading-tight text-muted-foreground">
                 {{ t.laden.offline }}
+            </div>
+
+            <div v-if="loeschFrage" role="alertdialog" class="flex flex-wrap items-center gap-1.5 rounded-md border border-destructive/30 bg-destructive/10 px-2 py-1.5 text-[11px]">
+                <span class="min-w-0 flex-1 font-medium text-destructive">{{ t.haupt.loeschenBestaetigen }}</span>
+                <button type="button" class="h-6 rounded border border-border bg-background px-2 font-medium hover:bg-muted" @click="loeschFrage = null">
+                    {{ t.haupt.abbrechen }}
+                </button>
+                <button type="button" class="h-6 rounded bg-destructive px-2 font-medium text-destructive-foreground" :disabled="beschaeftigt" @click="loeschenBestaetigen">
+                    {{ t.haupt.loeschen }}
+                </button>
             </div>
 
             <StartFeld
@@ -159,6 +179,7 @@ function menue(lauf: Eintrag | null, projekt: number, taetigkeit: number | null)
                     class="flex size-6 shrink-0 items-center justify-center rounded text-destructive hover:bg-foreground/10"
                     :disabled="beschaeftigt"
                     :title="t.haupt.stoppen"
+                    :aria-label="t.haupt.stoppen"
                     @click="aktion('stop', l.eintrag.project_id)"
                 >
                     <svg viewBox="0 0 16 16" class="size-2.5" aria-hidden="true"><rect x="3" y="3" width="10" height="10" rx="2" fill="currentColor" /></svg>
@@ -186,6 +207,13 @@ function menue(lauf: Eintrag | null, projekt: number, taetigkeit: number | null)
                     <span v-else class="truncate text-[11px] leading-4 text-muted-foreground">{{ k.taetigkeit?.name ?? k.projekt.client_name }}</span>
                 </button>
             </div>
+
+            <div v-if="kacheln.length === 0 && ohneKachel.length === 0" class="flex min-h-12 items-center justify-between gap-2 rounded-md bg-kachel px-3 py-2 text-[12px] text-muted-foreground">
+                <span class="min-w-0 flex-1 truncate">{{ t.haupt.kompaktLeer }}</span>
+                <button type="button" class="shrink-0 font-medium text-primary hover:underline" @click="emit('gross')">
+                    {{ t.haupt.gross }}
+                </button>
+            </div>
         </div>
 
         <!-- Statt Kopfzeile: Schließen, volle Ansicht, im Browser öffnen. Die Spalte
@@ -193,16 +221,16 @@ function menue(lauf: Eintrag | null, projekt: number, taetigkeit: number | null)
              höchstens 96 px, damit die Symbole bei mehreren Reihen nicht zu weit auseinanderstehen. -->
         <div data-tauri-drag-region class="flex max-h-24 w-6 shrink-0 flex-col">
             <!-- Symbole 12 px im 12er Raster, damit sie auf ganze Pixel fallen. -->
-            <button type="button" class="flex flex-1 items-center justify-center rounded text-muted-foreground hover:bg-foreground/10 hover:text-foreground" :title="t.haupt.schliessen" @click="verbergen()">
+            <button type="button" class="flex flex-1 items-center justify-center rounded text-muted-foreground hover:bg-foreground/10 hover:text-foreground" :title="t.haupt.schliessen" :aria-label="t.haupt.schliessen" @click="verbergen()">
                 <svg viewBox="0 0 12 12" class="size-3" aria-hidden="true"><path d="M3 3l6 6M9 3l-6 6" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" /></svg>
             </button>
-            <button type="button" class="flex flex-1 items-center justify-center rounded text-muted-foreground hover:bg-foreground/10 hover:text-foreground" :title="t.haupt.gross" @click="emit('gross')">
+            <button type="button" class="flex flex-1 items-center justify-center rounded text-muted-foreground hover:bg-foreground/10 hover:text-foreground" :title="t.haupt.gross" :aria-label="t.haupt.gross" @click="emit('gross')">
                 <!-- Vergrößern (Form wie lucide „maximize-2“). -->
                 <svg viewBox="0 0 12 12" class="size-3" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                     <path d="M7.5 1.5h3v3M4.5 10.5h-3v-3M10.5 1.5L7 5M1.5 10.5L5 7" />
                 </svg>
             </button>
-            <button type="button" class="flex flex-1 items-center justify-center rounded text-muted-foreground hover:bg-foreground/10 hover:text-foreground" :title="t.haupt.oeffnen" @click="appOeffnen()">
+            <button type="button" class="flex flex-1 items-center justify-center rounded text-muted-foreground hover:bg-foreground/10 hover:text-foreground" :title="t.haupt.oeffnen" :aria-label="t.haupt.oeffnen" @click="appOeffnen()">
                 <svg viewBox="0 0 12 12" class="size-3" aria-hidden="true">
                     <path d="M7 1.5h3.5V5M10.5 1.5L6 6M8.5 7v3.5h-7v-7H5" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round" />
                 </svg>

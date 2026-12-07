@@ -116,7 +116,7 @@ pub async fn widerrufen(client_id: &str, refresh: &str) {
 
 /// Bricht eine laufende Anmeldung ab (Knopf „Abbrechen“ im Fenster).
 pub fn abbrechen() {
-    if let Some(sender) = ABBRUCH.lock().unwrap().take() {
+    if let Some(sender) = ABBRUCH.lock().unwrap_or_else(|e| e.into_inner()).take() {
         let _ = sender.send(());
     }
 }
@@ -182,7 +182,7 @@ pub async fn anmelden(oeffnen: impl FnOnce(&str) -> Result<(), Fehler>) -> Resul
     .map_err(|e| Fehler::neu("oauth_url", Some(e.to_string())))?;
 
     let (sender, empfaenger) = oneshot::channel();
-    *ABBRUCH.lock().unwrap() = Some(sender);
+    *ABBRUCH.lock().unwrap_or_else(|e| e.into_inner()) = Some(sender);
 
     oeffnen(adresse.as_str())?;
 
@@ -192,7 +192,7 @@ pub async fn anmelden(oeffnen: impl FnOnce(&str) -> Result<(), Fehler>) -> Resul
         }
         _ = empfaenger => return Err(Fehler::neu("oauth_cancelled", None)),
     };
-    ABBRUCH.lock().unwrap().take();
+    ABBRUCH.lock().unwrap_or_else(|e| e.into_inner()).take();
 
     token_holen(
         &client.client_id,
@@ -217,10 +217,11 @@ async fn warten(lauscher: &TcpListener, state: &str) -> Result<String, Fehler> {
 
         let mut puffer = vec![0u8; 8192];
         let mut gelesen = 0;
+        let frist = tokio::time::Instant::now() + Duration::from_secs(5);
         while gelesen < puffer.len() {
-            match verbindung.read(&mut puffer[gelesen..]).await {
-                Ok(0) | Err(_) => break,
-                Ok(n) => {
+            match tokio::time::timeout_at(frist, verbindung.read(&mut puffer[gelesen..])).await {
+                Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,
+                Ok(Ok(n)) => {
                     gelesen += n;
                     if puffer[..gelesen].windows(4).any(|w| w == b"\r\n\r\n") {
                         break;

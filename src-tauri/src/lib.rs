@@ -29,7 +29,7 @@ mod zugang;
 use api::{Auswahl, Fehler, Timer};
 use einstellungen::{Aktion, Einstellungen};
 use meldung::Gestoppt;
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use tauri::{
     AppHandle, Emitter, LogicalSize, Manager, PhysicalPosition, WebviewWindow, WindowEvent,
@@ -38,9 +38,13 @@ use tauri_plugin_global_shortcut::{Shortcut, ShortcutState};
 use tauri_plugin_notification::NotificationExt;
 use tauri_plugin_opener::OpenerExt;
 use tauri_plugin_positioner::{Position, WindowExt};
+use tokio::sync::Notify;
 
-const APP_URL: &str = "https://app.horaka.com";
 const FENSTER: &str = "main";
+
+fn sperren<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 #[derive(Default)]
 struct Zustand {
@@ -64,6 +68,8 @@ struct Zustand {
     /// Zuletzt gesehene Bildschirme (Lage und Größe), um An- und Abstecken
     /// zu erkennen.
     bildschirme: Mutex<Vec<Bildschirm>>,
+    /// Weckt den Maus-Beobachter, wenn Ausblenden in der Kompaktansicht eingeschaltet wird.
+    maus_wecken: Notify,
 }
 
 type Bildschirm = (i32, i32, u32, u32);
@@ -85,10 +91,10 @@ struct Stand {
 
 fn stand(app: &AppHandle) -> Stand {
     let z = app.state::<Zustand>();
-    let auswahl = z.auswahl.lock().unwrap().clone();
-    let timer = z.timer.lock().unwrap().clone();
-    let offline = *z.offline.lock().unwrap();
-    let abschluss = z.abschluss.lock().unwrap().clone();
+    let auswahl = sperren(&z.auswahl).clone();
+    let timer = sperren(&z.timer).clone();
+    let offline = *sperren(&z.offline);
+    let abschluss = sperren(&z.abschluss).clone();
     Stand {
         verbunden: zugang::vorhanden(),
         offline,
@@ -104,7 +110,7 @@ fn stand(app: &AppHandle) -> Stand {
 fn offline_setzen(app: &AppHandle, offline: bool) {
     let geaendert = {
         let z = app.state::<Zustand>();
-        let mut alt = z.offline.lock().unwrap();
+        let mut alt = sperren(&z.offline);
         let geaendert = *alt != offline;
         *alt = offline;
         geaendert
@@ -114,30 +120,39 @@ fn offline_setzen(app: &AppHandle, offline: bool) {
     }
 }
 
-fn tray_neu(app: &AppHandle) {
+fn tray_neu(app: &AppHandle, hintergrund: bool) {
     let z = app.state::<Zustand>();
-    let timer = z.timer.lock().unwrap().clone();
-    let auswahl = z.auswahl.lock().unwrap().clone();
-    tray::aktualisieren(app, timer.as_ref(), auswahl.as_ref());
+    let timer = sperren(&z.timer).clone();
+    let auswahl = sperren(&z.auswahl).clone();
+    tray::aktualisieren(app, timer.as_ref(), auswahl.as_ref(), hintergrund);
 }
 
-fn uebernehmen(app: &AppHandle, timer: Timer) {
-    *app.state::<Zustand>().timer.lock().unwrap() = Some(timer);
-    tray_neu(app);
+fn uebernehmen(app: &AppHandle, timer: Timer, hintergrund: bool) {
+    *sperren(&app.state::<Zustand>().timer) = Some(timer);
+    tray_neu(app, hintergrund);
     let _ = app.emit("stand", stand(app));
 }
 
 /// Auswahl (wenn verlangt oder noch keine da) und Timer neu holen.
-async fn abgleichen(app: &AppHandle, auswahl_neu: bool) -> Result<(), Fehler> {
-    let fehlt = app.state::<Zustand>().auswahl.lock().unwrap().is_none();
+async fn abgleichen(app: &AppHandle, auswahl_neu: bool, hintergrund: bool) -> Result<(), Fehler> {
+    let fehlt = sperren(&app.state::<Zustand>().auswahl).is_none();
     if auswahl_neu || fehlt {
         let auswahl = api::auswahl().await?;
-        *app.state::<Zustand>().auswahl.lock().unwrap() = Some(auswahl);
+        *sperren(&app.state::<Zustand>().auswahl) = Some(auswahl);
     }
     let timer = api::timer().await?;
-    *app.state::<Zustand>().offline.lock().unwrap() = false;
-    uebernehmen(app, timer);
+    *sperren(&app.state::<Zustand>().offline) = false;
+    uebernehmen(app, timer, hintergrund);
     Ok(())
+}
+
+/// Nur die Auswahl (Favoriten und Zuletzt) nach einer Aktion im Hintergrund auffrischen.
+async fn auswahl_auffrischen(app: &AppHandle) {
+    if let Ok(auswahl) = api::auswahl().await {
+        *sperren(&app.state::<Zustand>().auswahl) = Some(auswahl);
+        tray_neu(app, true);
+        let _ = app.emit("stand", stand(app));
+    }
 }
 
 /// Ein abgelaufener oder widerrufener Token trennt die Verbindung; ohne Netz
@@ -148,9 +163,9 @@ fn fehler_behandeln(app: &AppHandle, fehler: Fehler) -> Fehler {
     } else if fehler.code == "unauthorized" {
         zugang::loeschen();
         let z = app.state::<Zustand>();
-        *z.timer.lock().unwrap() = None;
-        *z.auswahl.lock().unwrap() = None;
-        tray_neu(app);
+        *sperren(&z.timer) = None;
+        *sperren(&z.auswahl) = None;
+        tray_neu(app, false);
         let _ = app.emit("stand", stand(app));
     }
     fehler
@@ -170,28 +185,19 @@ fn benachrichtigen(app: &AppHandle, titel: &str, text: &str) {
 /// Gestoppte Einträge in den Abschluss legen, wenn nach der Notiz gefragt
 /// werden soll; aus dem Hintergrund öffnet sich dazu das Fenster.
 fn abschluss_merken(app: &AppHandle, vorher: Option<&Timer>, nachher: &Timer, zeigen: bool) {
-    let fragen = app
-        .state::<Zustand>()
-        .einstellungen
-        .lock()
-        .unwrap()
-        .notiz_beim_stoppen;
+    let fragen = sperren(&app.state::<Zustand>().einstellungen).notiz_beim_stoppen;
     let gestoppt = meldung::gestoppte(vorher, nachher);
     if !fragen || gestoppt.is_empty() {
         return;
     }
-    app.state::<Zustand>()
-        .abschluss
-        .lock()
-        .unwrap()
-        .extend(gestoppt);
+    sperren(&app.state::<Zustand>().abschluss).extend(gestoppt);
     let _ = app.emit("stand", stand(app));
     if zeigen {
         let offen = app
             .get_webview_window(FENSTER)
             .is_some_and(|w| w.is_visible().unwrap_or(false));
         if !offen {
-            *app.state::<Zustand>().abschluss_wieder_zu.lock().unwrap() = true;
+            *sperren(&app.state::<Zustand>().abschluss_wieder_zu) = true;
         }
         fenster_zeigen(app);
     }
@@ -203,11 +209,11 @@ fn abschluss_merken(app: &AppHandle, vorher: Option<&Timer>, nachher: &Timer, ze
 fn abschluss_erledigt(app: &AppHandle, id: i64) {
     let z = app.state::<Zustand>();
     let leer = {
-        let mut liste = z.abschluss.lock().unwrap();
+        let mut liste = sperren(&z.abschluss);
         liste.retain(|g| g.id != id);
         liste.is_empty()
     };
-    let wieder_zu = leer && std::mem::take(&mut *z.abschluss_wieder_zu.lock().unwrap());
+    let wieder_zu = leer && std::mem::take(&mut *sperren(&z.abschluss_wieder_zu));
     if wieder_zu {
         if let Some(w) = app.get_webview_window(FENSTER) {
             let _ = w.hide();
@@ -226,16 +232,16 @@ fn aktion_im_hintergrund(
     let h = app.clone();
     tauri::async_runtime::spawn(async move {
         let t = texte::Texte::fuer_system();
-        let vorher = h.state::<Zustand>().timer.lock().unwrap().clone();
+        let vorher = sperren(&h.state::<Zustand>().timer).clone();
         match api::ausloesen(aktion, projekt, taetigkeit).await {
             Ok(timer) => {
-                let auswahl = h.state::<Zustand>().auswahl.lock().unwrap().clone();
+                let auswahl = sperren(&h.state::<Zustand>().auswahl).clone();
                 let (titel, text) =
                     meldung::aenderung(t, vorher.as_ref(), &timer, auswahl.as_ref());
                 benachrichtigen(&h, &titel, &text);
-                uebernehmen(&h, timer.clone());
+                uebernehmen(&h, timer.clone(), false);
                 abschluss_merken(&h, vorher.as_ref(), &timer, true);
-                let _ = abgleichen(&h, true).await;
+                auswahl_auffrischen(&h).await;
             }
             Err(e) => {
                 let e = fehler_behandeln(&h, e);
@@ -252,13 +258,7 @@ fn aktion_im_hintergrund(
 
 /// Ein globales Tastenkürzel wurde gedrückt.
 fn kuerzel_ausfuehren(app: &AppHandle, gedrueckt: &Shortcut) {
-    let Some(k) = app
-        .state::<Zustand>()
-        .einstellungen
-        .lock()
-        .unwrap()
-        .fuer(gedrueckt)
-    else {
+    let Some(k) = sperren(&app.state::<Zustand>().einstellungen).fuer(gedrueckt) else {
         return;
     };
     match k.aktion {
@@ -269,25 +269,7 @@ fn kuerzel_ausfuehren(app: &AppHandle, gedrueckt: &Shortcut) {
         }
         Aktion::Stoppen => aktion_im_hintergrund(app, "stop", None, None),
         Aktion::Wechseln => aktion_im_hintergrund(app, "switch", k.projekt, k.taetigkeit),
-        Aktion::Umschalten => {
-            // Läuft die Kombination (ohne Tätigkeit: das Projekt), stoppt das
-            // Kürzel sie, sonst startet es sie.
-            let laeuft = app
-                .state::<Zustand>()
-                .timer
-                .lock()
-                .unwrap()
-                .as_ref()
-                .is_some_and(|t| {
-                    t.entries.iter().any(|e| {
-                        !e.ist_fahrt()
-                            && Some(e.project_id) == k.projekt
-                            && (k.taetigkeit.is_none() || e.activity_id == k.taetigkeit)
-                    })
-                });
-            let aktion = if laeuft { "stop" } else { "start" };
-            aktion_im_hintergrund(app, aktion, k.projekt, k.taetigkeit);
-        }
+        Aktion::Umschalten => aktion_im_hintergrund(app, "toggle", k.projekt, k.taetigkeit),
     }
 }
 
@@ -304,17 +286,22 @@ pub fn menu_ereignis(app: &AppHandle, id: &str) {
             spaeter_melden(app, "einstellungen_oeffnen");
         }
         "app" => {
-            let _ = app.opener().open_url(APP_URL, None::<&str>);
+            let _ = app.opener().open_url(oauth::app_basis(), None::<&str>);
         }
         "beenden" => app.exit(0),
         "stop" => aktion_im_hintergrund(app, "stop", None, None),
         _ => {
-            // Laufende Zeile im Menü: dieses Projekt stoppen.
-            if let Some(projekt) = id
-                .strip_prefix("stopp:")
-                .and_then(|s| s.parse::<i64>().ok())
-            {
-                aktion_im_hintergrund(app, "stop", Some(projekt), None);
+            // Laufende Zeile im Menü: dieses Projekt (optional mit Tätigkeit) stoppen.
+            if let Some(rest) = id.strip_prefix("stopp:") {
+                let mut teile = rest.split(':');
+                let projekt = teile.next().and_then(|s| s.parse::<i64>().ok());
+                let taetigkeit = teile
+                    .next()
+                    .and_then(|s| s.parse::<i64>().ok())
+                    .filter(|t| *t > 0);
+                if projekt.is_some() {
+                    aktion_im_hintergrund(app, "stop", projekt, taetigkeit);
+                }
                 return;
             }
             if let Some(rest) = id.strip_prefix("start:") {
@@ -337,8 +324,8 @@ pub fn fenster_zeigen(app: &AppHandle) {
         return;
     };
     let z = app.state::<Zustand>();
-    *z.eigene_bewegung.lock().unwrap() = Some(Instant::now());
-    let ort = *z.ort.lock().unwrap();
+    *sperren(&z.eigene_bewegung) = Some(Instant::now());
+    let ort = *sperren(&z.ort);
 
     match ort {
         Some((x, y)) => {
@@ -449,22 +436,22 @@ fn ort_sichtbar(w: &WebviewWindow, ort: (i32, i32), liste: &[Bildschirm]) -> boo
 /// einen übrigen Bildschirm. Die gemerkte Position bleibt, und ist ihr
 /// Bildschirm wieder da, kehrt das Fenster dorthin zurück.
 fn bildschirme_beobachten(app: &AppHandle) {
-    *app.state::<Zustand>().bildschirme.lock().unwrap() = bildschirme(app);
+    *sperren(&app.state::<Zustand>().bildschirme) = bildschirme(app);
     let h = app.clone();
     tauri::async_runtime::spawn(async move {
         loop {
-            tokio::time::sleep(Duration::from_secs(1)).await;
+            tokio::time::sleep(Duration::from_secs(3)).await;
             let jetzt = bildschirme(&h);
             let z = h.state::<Zustand>();
-            if jetzt.is_empty() || *z.bildschirme.lock().unwrap() == jetzt {
+            if jetzt.is_empty() || *sperren(&z.bildschirme) == jetzt {
                 continue;
             }
-            *z.bildschirme.lock().unwrap() = jetzt.clone();
-            let ort = *z.ort.lock().unwrap();
+            *sperren(&z.bildschirme) = jetzt.clone();
+            let ort = *sperren(&z.ort);
             let Some(w) = h.get_webview_window(FENSTER) else {
                 continue;
             };
-            *z.eigene_bewegung.lock().unwrap() = Some(Instant::now());
+            *sperren(&z.eigene_bewegung) = Some(Instant::now());
             if let Some(ort) = ort.filter(|o| ort_sichtbar(&w, *o, &jetzt)) {
                 let _ = w.set_position(PhysicalPosition::new(ort.0, ort.1));
             }
@@ -521,25 +508,22 @@ fn wegklicken_pruefen(app: &AppHandle) {
             return;
         }
         let z = h.state::<Zustand>();
-        let zieht = z
-            .ziehen_um
-            .lock()
-            .unwrap()
-            .is_some_and(|um| um.elapsed() < Duration::from_millis(1500));
+        let zieht =
+            sperren(&z.ziehen_um).is_some_and(|um| um.elapsed() < Duration::from_millis(1500));
         if zieht {
             // Fokus zurück, damit späteres Wegklicken wieder schließt.
             let _ = w.set_focus();
             return;
         }
         let _ = w.hide();
-        *z.verborgen_um.lock().unwrap() = Some(Instant::now());
+        *sperren(&z.verborgen_um) = Some(Instant::now());
     });
 }
 
 /// Das Fenster meldet einen Druck auf die Kopfzeile (Beginn des Ziehens).
 #[tauri::command]
 fn ziehen_beginnt(app: AppHandle) {
-    *app.state::<Zustand>().ziehen_um.lock().unwrap() = Some(Instant::now());
+    *sperren(&app.state::<Zustand>().ziehen_um) = Some(Instant::now());
 }
 
 pub fn fenster_umschalten(app: &AppHandle) {
@@ -552,11 +536,7 @@ pub fn fenster_umschalten(app: &AppHandle) {
     }
     // Der Klick auf das Symbol nimmt dem Fenster zuerst den Fokus und
     // verbirgt es; gleich danach heißt der Klick also „zu“.
-    let gerade = app
-        .state::<Zustand>()
-        .verborgen_um
-        .lock()
-        .unwrap()
+    let gerade = sperren(&app.state::<Zustand>().verborgen_um)
         .is_some_and(|um| um.elapsed() < Duration::from_millis(300));
     if !gerade {
         fenster_zeigen(app);
@@ -579,8 +559,8 @@ async fn verbinden(app: AppHandle, token: String) -> Result<Stand, Fehler> {
     zugang::speichern(zugang::Zugang::Token {
         token: token.clone(),
     })?;
-    *app.state::<Zustand>().auswahl.lock().unwrap() = Some(auswahl);
-    abgleichen(&app, false)
+    *sperren(&app.state::<Zustand>().auswahl) = Some(auswahl);
+    abgleichen(&app, false, false)
         .await
         .map_err(|e| fehler_behandeln(&app, e))?;
     Ok(stand(&app))
@@ -616,8 +596,8 @@ async fn anmelden(app: AppHandle) -> Result<Stand, Fehler> {
     })
     .await?;
     zugang::speichern(neu)?;
-    *app.state::<Zustand>().auswahl.lock().unwrap() = Some(auswahl);
-    abgleichen(&app, false)
+    *sperren(&app.state::<Zustand>().auswahl) = Some(auswahl);
+    abgleichen(&app, false, false)
         .await
         .map_err(|e| fehler_behandeln(&app, e))?;
     fenster_zeigen(&app);
@@ -633,12 +613,12 @@ fn anmeldung_abbrechen() {
 fn trennen(app: AppHandle) -> Stand {
     zugang::loeschen();
     let z = app.state::<Zustand>();
-    *z.timer.lock().unwrap() = None;
-    *z.auswahl.lock().unwrap() = None;
-    *z.offline.lock().unwrap() = false;
-    z.abschluss.lock().unwrap().clear();
-    *z.abschluss_wieder_zu.lock().unwrap() = false;
-    tray_neu(&app);
+    *sperren(&z.timer) = None;
+    *sperren(&z.auswahl) = None;
+    *sperren(&z.offline) = false;
+    sperren(&z.abschluss).clear();
+    *sperren(&z.abschluss_wieder_zu) = false;
+    tray_neu(&app, false);
     stand(&app)
 }
 
@@ -660,7 +640,7 @@ async fn notiz_setzen(
     {
         abschluss_erledigt(&app, id);
         let z = app.state::<Zustand>();
-        let mut timer = z.timer.lock().unwrap();
+        let mut timer = sperren(&z.timer);
         if let Some(timer) = timer.as_mut() {
             for e in timer.entries.iter_mut().filter(|e| e.id == id) {
                 e.note = notiz.clone();
@@ -691,7 +671,7 @@ async fn start_setzen(app: AppHandle, id: i64, start: String) -> Result<Stand, F
     api::start_setzen(id, start)
         .await
         .map_err(|e| fehler_behandeln(&app, e))?;
-    abgleichen(&app, false)
+    abgleichen(&app, false, false)
         .await
         .map_err(|e| fehler_behandeln(&app, e))?;
     Ok(stand(&app))
@@ -703,7 +683,7 @@ async fn eintrag_verwerfen(app: AppHandle, id: i64) -> Result<Stand, Fehler> {
     api::verwerfen(id)
         .await
         .map_err(|e| fehler_behandeln(&app, e))?;
-    abgleichen(&app, false)
+    abgleichen(&app, false, false)
         .await
         .map_err(|e| fehler_behandeln(&app, e))?;
     Ok(stand(&app))
@@ -734,8 +714,10 @@ async fn update_suchen(app: AppHandle) -> Result<Stand, Fehler> {
 #[tauri::command]
 async fn update_installieren(app: AppHandle) -> Result<(), Fehler> {
     let h = app.clone();
-    let _ = h.emit("stand", stand(&h));
-    let ergebnis = aktualisieren::installieren(&app).await;
+    let ergebnis = aktualisieren::installieren(&app, || {
+        let _ = h.emit("stand", stand(&h));
+    })
+    .await;
     let _ = h.emit("stand", stand(&h));
     ergebnis
 }
@@ -748,12 +730,7 @@ fn updates_regelmaessig(app: &AppHandle) {
         tokio::time::sleep(Duration::from_secs(15)).await;
         let mut gemeldet: Option<String> = None;
         loop {
-            let an = h
-                .state::<Zustand>()
-                .einstellungen
-                .lock()
-                .unwrap()
-                .updates_suchen;
+            let an = sperren(&h.state::<Zustand>().einstellungen).updates_suchen;
             if an {
                 if let Ok(Some(version)) = aktualisieren::suchen(&h).await {
                     let _ = h.emit("stand", stand(&h));
@@ -775,15 +752,17 @@ fn updates_regelmaessig(app: &AppHandle) {
 
 #[tauri::command]
 fn einstellungen_lesen(app: AppHandle) -> Einstellungen {
-    app.state::<Zustand>().einstellungen.lock().unwrap().clone()
+    sperren(&app.state::<Zustand>().einstellungen).clone()
 }
 
 #[tauri::command]
 fn einstellungen_speichern(app: AppHandle, neu: Einstellungen) -> EinstellungenAntwort {
     let (einstellungen, belegt) = einstellungen::uebernehmen(&app, neu);
-    *app.state::<Zustand>().einstellungen.lock().unwrap() = einstellungen.clone();
+    let z = app.state::<Zustand>();
+    *sperren(&z.einstellungen) = einstellungen.clone();
+    z.maus_wecken.notify_one();
     api::sprache_waehlen(&einstellungen.sprache);
-    tray_neu(&app);
+    tray_neu(&app, false);
     EinstellungenAntwort {
         einstellungen,
         belegt,
@@ -798,7 +777,7 @@ fn kuerzel_pausieren(app: AppHandle) {
 
 #[tauri::command]
 fn kuerzel_fortsetzen(app: AppHandle) -> Vec<String> {
-    let e = app.state::<Zustand>().einstellungen.lock().unwrap().clone();
+    let e = sperren(&app.state::<Zustand>().einstellungen).clone();
     einstellungen::kuerzel_anmelden(&app, &e)
 }
 
@@ -807,7 +786,7 @@ async fn neu_laden(app: AppHandle) -> Result<Stand, Fehler> {
     if !zugang::vorhanden() {
         return Ok(stand(&app));
     }
-    abgleichen(&app, true)
+    abgleichen(&app, true, false)
         .await
         .map_err(|e| fehler_behandeln(&app, e))?;
     Ok(stand(&app))
@@ -820,52 +799,51 @@ async fn ausloesen(
     projekt: Option<i64>,
     taetigkeit: Option<i64>,
 ) -> Result<Stand, Fehler> {
-    let vorher = app.state::<Zustand>().timer.lock().unwrap().clone();
+    let vorher = sperren(&app.state::<Zustand>().timer).clone();
     let timer = api::ausloesen(&aktion, projekt, taetigkeit)
         .await
         .map_err(|e| fehler_behandeln(&app, e))?;
-    uebernehmen(&app, timer.clone());
+    uebernehmen(&app, timer.clone(), false);
     abschluss_merken(&app, vorher.as_ref(), &timer, false);
     // Zuletzt verwendet ändert sich mit jedem Start.
     let h = app.clone();
     tauri::async_runtime::spawn(async move {
-        let _ = abgleichen(&h, true).await;
+        auswahl_auffrischen(&h).await;
     });
     Ok(stand(&app))
 }
 
 /// Kompaktansicht mit Ausblenden: meldet dem Fenster `maus` (true, wenn der
-/// Zeiger über dem Fenster ist). Das System schickt einem Fenster ohne Fokus
-/// nicht überall Mausereignisse, deshalb fragt Rust die Position selbst ab.
+/// Zeiger über dem Fenster ist). Ruht ereignisgesteuert, solange die Option aus ist.
 fn maus_beobachten(app: &AppHandle) {
     let h = app.clone();
     tauri::async_runtime::spawn(async move {
         let mut zuletzt: Option<bool> = None;
         loop {
             let aktiv = {
-                let e = h.state::<Zustand>().einstellungen.lock().unwrap().clone();
+                let e = sperren(&h.state::<Zustand>().einstellungen);
                 e.kompakt && e.kompakt_durchsichtig
             };
-            if aktiv {
-                if let (Some(w), Ok(zeiger)) = (h.get_webview_window(FENSTER), h.cursor_position())
+            if !aktiv {
+                zuletzt = None;
+                h.state::<Zustand>().maus_wecken.notified().await;
+                continue;
+            }
+            if let (Some(w), Ok(zeiger)) = (h.get_webview_window(FENSTER), h.cursor_position()) {
+                if let (Ok(pos), Ok(groesse), Ok(true)) =
+                    (w.outer_position(), w.outer_size(), w.is_visible())
                 {
-                    if let (Ok(pos), Ok(groesse), Ok(true)) =
-                        (w.outer_position(), w.outer_size(), w.is_visible())
-                    {
-                        let drueber = zeiger.x >= f64::from(pos.x)
-                            && zeiger.y >= f64::from(pos.y)
-                            && zeiger.x < f64::from(pos.x) + f64::from(groesse.width)
-                            && zeiger.y < f64::from(pos.y) + f64::from(groesse.height);
-                        if zuletzt != Some(drueber) {
-                            zuletzt = Some(drueber);
-                            let _ = h.emit("maus", drueber);
-                        }
+                    let drueber = zeiger.x >= f64::from(pos.x)
+                        && zeiger.y >= f64::from(pos.y)
+                        && zeiger.x < f64::from(pos.x) + f64::from(groesse.width)
+                        && zeiger.y < f64::from(pos.y) + f64::from(groesse.height);
+                    if zuletzt != Some(drueber) {
+                        zuletzt = Some(drueber);
+                        let _ = h.emit("maus", drueber);
                     }
                 }
-            } else {
-                zuletzt = None;
             }
-            tokio::time::sleep(Duration::from_millis(if aktiv { 120 } else { 1000 })).await;
+            tokio::time::sleep(Duration::from_millis(120)).await;
         }
     });
 }
@@ -876,7 +854,7 @@ fn groesse_setzen(app: AppHandle, breite: f64, hoehe: f64) {
     let Some(w) = app.get_webview_window(FENSTER) else {
         return;
     };
-    *app.state::<Zustand>().eigene_bewegung.lock().unwrap() = Some(Instant::now());
+    *sperren(&app.state::<Zustand>().eigene_bewegung) = Some(Instant::now());
     // Die Kompaktansicht soll über allem bleiben, auch nach einem Wechsel.
     let _ = w.set_always_on_top(true);
     let _ = w.set_size(LogicalSize::new(
@@ -886,7 +864,7 @@ fn groesse_setzen(app: AppHandle, breite: f64, hoehe: f64) {
     // Am Symbol (nicht gezogen, nicht kompakt) bleibt das Fenster an der
     // Taskleiste, wenn es niedriger wird (Notizfenster nach Inhalt).
     let z = app.state::<Zustand>();
-    let am_symbol = z.ort.lock().unwrap().is_none() && !z.einstellungen.lock().unwrap().kompakt;
+    let am_symbol = sperren(&z.ort).is_none() && !sperren(&z.einstellungen).kompakt;
     if am_symbol {
         let _ = an_symbol_setzen(&w);
     }
@@ -904,7 +882,7 @@ fn verbergen(app: AppHandle) {
 fn app_oeffnen(app: AppHandle, pfad: Option<String>) {
     let ziel = format!(
         "{}/{}",
-        APP_URL,
+        oauth::app_basis(),
         pfad.unwrap_or_default().trim_start_matches('/')
     );
     let _ = app.opener().open_url(ziel, None::<&str>);
@@ -972,9 +950,9 @@ pub fn run() {
             einstellungen::kuerzel_anmelden(app.handle(), &geladen);
             api::sprache_waehlen(&geladen.sprache);
             let kompakt = geladen.kompakt;
-            *app.state::<Zustand>().einstellungen.lock().unwrap() = geladen;
+            *sperren(&app.state::<Zustand>().einstellungen) = geladen;
 
-            *app.state::<Zustand>().ort.lock().unwrap() = ort_laden(app.handle());
+            *sperren(&app.state::<Zustand>().ort) = ort_laden(app.handle());
 
             if let Some(w) = app.get_webview_window(FENSTER) {
                 let h = app.handle().clone();
@@ -984,10 +962,10 @@ pub fn run() {
                     // nicht, wenn es woandershin gezogen wurde.
                     WindowEvent::Focused(false) => {
                         let z = h.state::<Zustand>();
-                        let am_symbol = z.ort.lock().unwrap().is_none();
-                        let kompakt = z.einstellungen.lock().unwrap().kompakt;
-                        let hat_daten = z.auswahl.lock().unwrap().is_some();
-                        let fragt = !z.abschluss.lock().unwrap().is_empty();
+                        let am_symbol = sperren(&z.ort).is_none();
+                        let kompakt = sperren(&z.einstellungen).kompakt;
+                        let hat_daten = sperren(&z.auswahl).is_some();
+                        let fragt = !sperren(&z.abschluss).is_empty();
                         if am_symbol && !kompakt && hat_daten && !fragt {
                             wegklicken_pruefen(&h);
                         }
@@ -995,10 +973,7 @@ pub fn run() {
                     // Gezogen (nicht von der App bewegt): Position merken.
                     WindowEvent::Moved(pos) => {
                         let z = h.state::<Zustand>();
-                        let selbst = z
-                            .eigene_bewegung
-                            .lock()
-                            .unwrap()
+                        let selbst = sperren(&z.eigene_bewegung)
                             .is_some_and(|um| um.elapsed() < Duration::from_millis(600));
                         let sichtbar = h
                             .get_webview_window(FENSTER)
@@ -1007,10 +982,10 @@ pub fn run() {
                         // Haben sich die Bildschirme geändert, schiebt das
                         // System das Fenster, nicht der Nutzer.
                         let jetzt = bildschirme(&h);
-                        let umgesteckt = *z.bildschirme.lock().unwrap() != jetzt;
+                        let umgesteckt = *sperren(&z.bildschirme) != jetzt;
                         if !selbst && sichtbar && !umgesteckt {
-                            *z.ziehen_um.lock().unwrap() = Some(Instant::now());
-                            *z.ort.lock().unwrap() = Some((pos.x, pos.y));
+                            *sperren(&z.ziehen_um) = Some(Instant::now());
+                            *sperren(&z.ort) = Some((pos.x, pos.y));
                             ort_speichern(&h, Some((pos.x, pos.y)));
                         }
                     }
@@ -1036,17 +1011,17 @@ pub fn run() {
                 let mut runde: u32 = 0;
                 loop {
                     if zugang::vorhanden() {
-                        if let Err(e) = abgleichen(&h, runde.is_multiple_of(10)).await {
+                        if let Err(e) = abgleichen(&h, runde.is_multiple_of(10), true).await {
                             let e = fehler_behandeln(&h, e);
                             if e.code != "network" {
                                 let _ = h.emit("fehler", e);
                             }
                         }
                     } else {
-                        tray_neu(&h);
+                        tray_neu(&h, true);
                     }
                     runde = runde.wrapping_add(1);
-                    let offline = *h.state::<Zustand>().offline.lock().unwrap();
+                    let offline = *sperren(&h.state::<Zustand>().offline);
                     tokio::time::sleep(Duration::from_secs(if offline { 5 } else { 30 })).await;
                 }
             });

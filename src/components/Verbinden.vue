@@ -49,7 +49,7 @@ async function mitGeraetetoken() {
         <div data-tauri-drag-region class="-mx-5 -mt-5 flex cursor-default items-center gap-3 px-5 pt-5 pb-1">
             <Zeichen class="pointer-events-none size-9" />
             <h1 data-tauri-drag-region class="flex-1 text-base font-semibold">{{ t.verbinden.titel }}</h1>
-            <button type="button" class="flex size-8 items-center justify-center rounded-md text-muted-foreground hover:bg-muted" :title="t.haupt.schliessen" @click="verbergen()">
+            <button type="button" class="flex size-8 items-center justify-center rounded-md text-muted-foreground hover:bg-muted" :title="t.haupt.schliessen" :aria-label="t.haupt.schliessen" @click="verbergen()">
                 <svg viewBox="0 0 16 16" class="size-4" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" /></svg>
             </button>
         </div>

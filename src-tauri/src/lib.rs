@@ -821,7 +821,8 @@ fn maus_beobachten(app: &AppHandle) {
         let mut zuletzt: Option<bool> = None;
         loop {
             let aktiv = {
-                let e = sperren(&h.state::<Zustand>().einstellungen);
+                let z = h.state::<Zustand>();
+                let e = sperren(&z.einstellungen);
                 e.kompakt && e.kompakt_durchsichtig
             };
             if !aktiv {
